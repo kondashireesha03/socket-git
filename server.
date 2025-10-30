@@ -1,0 +1,445 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <arpa/inet.h>
+#include <pthread.h>
+#include <errno.h>
+#include <getopt.h>
+
+#define PORT 8080
+#define BACKLOG 5
+#define BUFFER_SIZE 1024
+#define MAX_CLIENTS 6
+
+typedef enum {
+    CLIENT_CONNECTED,
+    CLIENT_DISCONNECTED
+} client_state_t;
+
+typedef struct {
+    int socket;
+    struct sockaddr_in addr;
+    int id;
+    client_state_t state;
+} client_info;
+
+typedef enum {
+    ERR_NONE = 0,
+    ERR_SOCKET_CREATE,
+    ERR_SETSOCKOPT,
+    ERR_BIND,
+    ERR_LISTEN,
+    ERR_CALLOC,
+    ERR_ACCEPT,
+    ERR_MALLOC,
+    ERR_PTHREAD_CREATE,
+    ERR_SEND,
+    ERR_RECV,
+    ERR_INVALID_INPUT
+} server_error_t;
+
+typedef struct {
+    int server_fd;
+    struct sockaddr_in serv_addr;
+    client_info *clients;
+    int client_count;
+    int running;
+    server_error_t last_error;
+} server_config;
+
+server_config server;
+
+// --- Connected clients list ---
+typedef struct {
+    int id;
+    char ip[INET_ADDRSTRLEN];
+    int port;
+} connected_client_t;
+
+connected_client_t connected_list[MAX_CLIENTS];
+int connected_count = 0;
+
+void add_connected_client(client_info *client) {
+    if (connected_count < MAX_CLIENTS) {
+        connected_list[connected_count].id = client->id;
+        strncpy(connected_list[connected_count].ip, inet_ntoa(client->addr.sin_addr), INET_ADDRSTRLEN);
+        connected_list[connected_count].ip[INET_ADDRSTRLEN-1] = '\0';
+        connected_list[connected_count].port = ntohs(client->addr.sin_port);
+        connected_count++;
+    } else {
+        printf("add_connected_client: connected_list full\n");
+    }
+}
+
+void remove_connected_client(int client_id) {
+    int found = 0;
+    for (int i = 0; i < connected_count; i++) {
+        if (connected_list[i].id == client_id) {
+            found = 1;
+        }
+        if (found && i < connected_count - 1) {
+            connected_list[i] = connected_list[i + 1];
+        }
+    }
+    if (found) connected_count--;
+}
+
+// --- Messaging helpers ---
+void send_to_all(char *msg) {
+    int i = 0;
+    while (i < MAX_CLIENTS) {
+        if (server.clients[i].socket > 0 && server.clients[i].state == CLIENT_CONNECTED) {
+            ssize_t s = send(server.clients[i].socket, msg, strlen(msg), 0);
+            if (s < 0) {
+                perror("send_to_all: send failed");
+                server.last_error = ERR_SEND;
+            } else {
+                server.last_error = ERR_NONE;
+            }
+        }
+        i++;
+    }
+}
+
+void send_to_client(int client_id, char *msg) {
+    if (client_id >= 1 && client_id <= MAX_CLIENTS) {
+        if (server.clients[client_id - 1].state == CLIENT_CONNECTED) {
+            ssize_t s = send(server.clients[client_id - 1].socket, msg, strlen(msg), 0);
+            if (s < 0) {
+                perror("send_to_client: send failed");
+                server.last_error = ERR_SEND;
+            } else {
+                server.last_error = ERR_NONE;
+            }
+        } else {
+            printf("send_to_client: client %d not connected\n", client_id);
+            server.last_error = ERR_INVALID_INPUT;
+        }
+    } else {
+        printf("send_to_client: invalid client id %d\n", client_id);
+        server.last_error = ERR_INVALID_INPUT;
+    }
+}
+
+// --- Command Handlers ---
+typedef void (*command_handler_t)(char *target, char *msg);
+
+void handle_stop(char *target, char *msg) {
+    int i = 0;
+    while (i < MAX_CLIENTS) {
+        if (server.clients[i].state == CLIENT_CONNECTED) {
+            ssize_t s = send(server.clients[i].socket, "Server stopping", 15, 0);
+            if (s < 0) {
+                perror("handle_stop: send failed");
+                server.last_error = ERR_SEND;
+            } else {
+                server.last_error = ERR_NONE;
+            }
+            close(server.clients[i].socket);
+            server.clients[i].socket = -1;
+            server.clients[i].state = CLIENT_DISCONNECTED;
+            remove_connected_client(i + 1);
+        }
+        i++;
+    }
+    server.running = 0;
+}
+
+void handle_con(char *target, char *msg) {
+    int i = 0;
+    printf("Connected clients:\n");
+    while (i < connected_count) {
+        printf("Client %d - IP: %s, Port: %d\n",
+               connected_list[i].id,
+               connected_list[i].ip,
+               connected_list[i].port);
+        i++;
+    }
+}
+
+void handle_dis(char *target, char *msg) {
+    int i = 0;
+    printf("Disconnected clients:\n");
+    while (i < MAX_CLIENTS) {
+        if (server.clients[i].state == CLIENT_DISCONNECTED) {
+            printf("Client %d - Last IP: %s, Port: %d\n",
+                   i + 1,
+                   inet_ntoa(server.clients[i].addr.sin_addr),
+                   ntohs(server.clients[i].addr.sin_port));
+        }
+        i++;
+    }
+}
+
+void handle_all(char *target, char *msg) {
+    if (msg == NULL) {
+        printf("handle_all: no message provided\n");
+        server.last_error = ERR_INVALID_INPUT;
+    } else {
+        send_to_all(msg);
+    }
+}
+
+void handle_client_msg(char *target, char *msg) {
+    int cid = atoi(target);
+    if (cid > 0 && cid <= MAX_CLIENTS) {
+        if (!msg || strcmp(msg, "exit") == 0) {
+            if (server.clients[cid-1].state == CLIENT_CONNECTED) {
+                ssize_t s = send(server.clients[cid-1].socket, "Disconnected by server", 22, 0);
+                if (s < 0) {
+                    perror("handle_client_msg: send failed");
+                    server.last_error = ERR_SEND;
+                } else {
+                    server.last_error = ERR_NONE;
+                }
+                close(server.clients[cid-1].socket);
+                server.clients[cid-1].socket = -1;
+                server.clients[cid-1].state = CLIENT_DISCONNECTED;
+                remove_connected_client(cid);
+                printf("Client %d disconnected\n", cid);
+            } else {
+                printf("Client %d is not connected\n", cid);
+                server.last_error = ERR_INVALID_INPUT;
+            }
+        } else {
+            send_to_client(cid, msg);
+        }
+    } else {
+        printf("Invalid client ID\n");
+        server.last_error = ERR_INVALID_INPUT;
+    }
+}
+
+// Commands array
+typedef struct { const char *name; command_handler_t handler; } command_t;
+command_t commands[] = { {"stop", handle_stop}, {"con", handle_con}, {"dis", handle_dis}, {"all", handle_all} };
+
+// --- Server send thread ---
+void *server_send_thread(void *arg) {
+    char input[BUFFER_SIZE];
+    server.running = 1;
+    printf("Enter ('all <msg>' | '<id> <msg>' | '<id> exit' | 'stop' | 'con' | 'dis'):\n");
+
+    while (server.running) {
+        if (fgets(input, sizeof(input), stdin)) {
+            input[strcspn(input, "\n")] = '\0';
+            if (strlen(input) > 0) {
+                char *space = strchr(input, ' ');
+                char *target = input;
+                char *msg = space ? space + 1 : NULL;
+                if (space) *space = '\0';
+
+                int handled = 0;
+                int i = 0;
+                while (i < (int)(sizeof(commands)/sizeof(commands[0]))) {
+                    if (strcmp(target, commands[i].name) == 0) {
+                        commands[i].handler(target, msg);
+                        handled = 1;
+                    }
+                    i++;
+                }
+                if (!handled) {
+                    handle_client_msg(target, msg);
+                }
+            } else {
+                server.last_error = ERR_INVALID_INPUT;
+            }
+        } else {
+            perror("server_send_thread: fgets failed");
+            server.last_error = ERR_RECV;
+            break;
+        }
+    }
+    pthread_exit(NULL);
+}
+
+// --- Handle client ---
+void* handle_client(void *arg) {
+    client_info *client = (client_info*)arg;
+    char buffer[BUFFER_SIZE];
+    if (!client) return NULL;
+
+    server.clients[client->id - 1] = *client;
+    add_connected_client(client);
+
+    printf("Client%d connected (IP:%s, Port:%d)\n",
+           client->id,
+           inet_ntoa(client->addr.sin_addr),
+           ntohs(client->addr.sin_port));
+
+    int running = 1;
+    while (running) {
+        int bytes_read = read(client->socket, buffer, BUFFER_SIZE - 1);
+        if (bytes_read > 0) {
+            buffer[bytes_read] = '\0';
+            printf("Message from client%d: %s\n", client->id, buffer);
+        } else {
+            if (bytes_read == 0) {
+                printf("Client%d disconnected\n", client->id);
+            } else {
+                perror("handle_client: read failed");
+            }
+            close(client->socket);
+            server.clients[client->id - 1].socket = -1;
+            server.clients[client->id - 1].state = CLIENT_DISCONNECTED;
+            remove_connected_client(client->id);
+            running = 0;
+        }
+    }
+
+    free(client);
+    return NULL;
+}
+
+// --- Accept clients ---
+void accept_clients() {
+    while (server.running) {
+        struct sockaddr_in client_addr;
+        socklen_t addr_len = sizeof(client_addr);
+        int new_socket = accept(server.server_fd, (struct sockaddr*)&client_addr, &addr_len);
+
+        if (new_socket >= 0) {
+            if (server.client_count < MAX_CLIENTS) {
+                client_info *client = malloc(sizeof(client_info));
+                if (client != NULL) {
+                    client->socket = new_socket;
+                    client->addr = client_addr;
+                    client->id = ++server.client_count;
+                    client->state = CLIENT_CONNECTED;
+
+                    pthread_t tid;
+                    if (pthread_create(&tid, NULL, handle_client, client) != 0) {
+                        perror("accept_clients: pthread_create failed");
+                        close(new_socket);
+                        free(client);
+                        server.client_count--;
+                    } else {
+                        pthread_detach(tid);
+                    }
+                } else {
+                    perror("accept_clients: malloc failed");
+                    close(new_socket);
+                }
+            } else {
+                printf("Maximum clients reached. Connection refused\n");
+                close(new_socket);
+            }
+        } else {
+            if (errno != EINTR) perror("accept_clients: accept failed");
+            sleep(1);
+        }
+    }
+}
+
+// --- Timer thread ---
+void *timer_thread(void *arg) {
+    struct timeval tv;
+    while (server.running) {
+        // Wait for 10 seconds using select()
+        tv.tv_sec = 10;
+        tv.tv_usec = 0;
+        select(0, NULL, NULL, NULL, &tv);  // acts like sleep(10)
+
+        const char msg[] = "Server: I am online\n";
+        for (int i = 0; i < MAX_CLIENTS; i++) {
+            if (server.clients[i].state == CLIENT_CONNECTED) {
+                send(server.clients[i].socket, msg, strlen(msg), 0);
+            }
+        }
+    }
+
+    pthread_exit(NULL);
+}
+
+// --- Main ---
+// --- Main ---
+int main(int argc, char *argv[]) {
+    int opt;
+    int port = PORT, max_clients = MAX_CLIENTS;
+    char *ip_addr = "0.0.0.0"; // default (INADDR_ANY)
+
+    // --- Long + Short options setup ---
+    static struct option long_opts[] = {
+        {"i", required_argument, 0, 'i'},
+        {"p", required_argument, 0, 'p'},
+        {"m", required_argument, 0, 'm'},
+        {"h", no_argument,       0, 'h'},
+        {0, 0, 0, 0}
+    };
+
+    // --- Parse options ---
+    while ((opt = getopt_long(argc, argv, "i:p:m:h", long_opts, NULL)) != -1) {
+        switch (opt) {
+            case 'i':
+                ip_addr = optarg;
+                break;
+            case 'p':
+                port = atoi(optarg);
+                break;
+            case 'm':
+                max_clients = atoi(optarg);
+                break;
+            case 'h':
+                printf("Usage: %s [--i <IP>] [-p <port>] [-m <max_clients>] [-h]\n", argv[0]);
+                printf("Options:\n");
+                printf("  --i <IP>          Set server IP (default: 0.0.0.0)\n");
+                printf("  -p <port>         Set port number (default: %d)\n", PORT);
+                printf("  -m <max_clients>  Max connected clients (default: %d)\n", MAX_CLIENTS);
+                printf("  -h                Show this help\n");
+                return 0;
+            default:
+                fprintf(stderr, "Invalid option. Use -h for help.\n");
+                return 1;
+        }
+    }
+
+    // --- Setup server ---
+    server.clients = calloc(max_clients, sizeof(client_info));
+    if (!server.clients) {
+        perror("calloc failed");
+        return EXIT_FAILURE;
+    }
+
+    server.client_count = 0;
+    server.running = 1;
+
+    server.server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (server.server_fd < 0) {
+        perror("socket creation failed");
+        server.last_error = ERR_SOCKET_CREATE;
+        free(server.clients);
+        return EXIT_FAILURE;
+    }
+    server.last_error = ERR_NONE;
+
+    int optval = 1;
+    setsockopt(server.server_fd, SOL_SOCKET, SO_REUSEADDR, &optval, sizeof(optval));
+
+    server.serv_addr.sin_family = AF_INET;
+    server.serv_addr.sin_port = htons(port);
+    server.serv_addr.sin_addr.s_addr = inet_addr(ip_addr);
+
+    if (bind(server.server_fd, (struct sockaddr*)&server.serv_addr, sizeof(server.serv_addr)) < 0) {
+        perror("bind failed");
+        return EXIT_FAILURE;
+    }
+
+    listen(server.server_fd, BACKLOG);
+    printf("Server ready at %s:%d (max clients: %d)\n", ip_addr, port, max_clients);
+
+    pthread_t send_tid;
+    pthread_create(&send_tid, NULL, server_send_thread, NULL);
+    pthread_detach(send_tid);
+
+    pthread_t timer_tid;
+    pthread_create(&timer_tid, NULL, timer_thread, NULL);
+    pthread_detach(timer_tid);
+
+    accept_clients();
+
+    close(server.server_fd);
+    free(server.clients);
+
+    return 0;
+}
